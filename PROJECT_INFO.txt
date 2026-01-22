@@ -1,0 +1,107 @@
+================================================================================
+HYPERSPECTRAL ANOMALY DETECTION - PROJECT INFO
+================================================================================
+
+Project: Hyperspectral Anomaly Detection System
+Type: Full-Stack Web Application
+Team: Batch-11 [2025]
+
+================================================================================
+QUICK START
+================================================================================
+
+1. Install dependencies:
+   pip install -r requirements.txt
+
+2. Start application:
+   python start_app.py
+
+3. Open browser:
+   http://localhost:8501
+
+================================================================================
+PROJECT STRUCTURE
+================================================================================
+
+hyperspectral-anomaly-detection/
+├── src/
+│   ├── backend/app.py          - FastAPI backend (port 8000)
+│   └── frontend/app.py         - Streamlit frontend (port 8501)
+├── data/
+│   ├── cave/                   - Sample hyperspectral datasets (30+)
+│   ├── Pine_Dataset/           - Pine forest dataset
+│   └── user_uploads/           - Upload storage
+├── notebooks/                  - Jupyter notebooks (research/experiments)
+├── README.md                   - Complete documentation
+├── requirements.txt            - Python dependencies
+├── start_app.py               - Main launcher (both services)
+├── run.py                     - Backend launcher only
+├── start_backend.bat          - Windows: backend launcher
+├── start_frontend.bat         - Windows: frontend launcher
+└── test_connection.py         - Connection test utility
+
+================================================================================
+FEATURES
+================================================================================
+
+Algorithms:
+- K-Means Clustering (4 clusters, material segmentation)
+- RX (Reed-Xiaoli) Detector (statistical anomaly detection)
+
+File Support:
+- Hyperspectral .mat files (full spectral analysis)
+- Regular images: PNG, JPG, JPEG, TIFF (pseudo-hyperspectral)
+
+Outputs:
+- False Color Composite (enhanced spectral visualization)
+- Anomaly Heat Map / Segmentation Map
+- Overlay Visualization (anomalies on original image)
+
+================================================================================
+TECHNOLOGIES
+================================================================================
+
+Backend:
+- FastAPI (REST API)
+- NumPy, SciPy (numerical computing)
+- scikit-learn (K-Means)
+- scikit-image (image processing)
+- Matplotlib (visualization)
+
+Frontend:
+- Streamlit (web UI)
+- Pillow (image handling)
+- Requests (API communication)
+
+================================================================================
+USAGE
+================================================================================
+
+1. Upload image or .mat file
+2. Select algorithm:
+   - K-Means: For distinct material types
+   - RX: For rare anomalies/outliers
+3. Adjust threshold (RX only): 1-20%
+4. Click "Start Detection"
+5. View and download results
+
+================================================================================
+TESTING
+================================================================================
+
+Test connection:
+python test_connection.py
+
+Sample data:
+Use any .mat file from data/cave/ folder
+
+================================================================================
+DOCUMENTATION
+================================================================================
+
+Complete guide: README.md
+Inline help: Available in the web interface
+
+================================================================================
+STATUS: PRODUCTION READY
+================================================================================
