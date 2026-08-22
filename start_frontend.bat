@@ -1,3 +1,0 @@
-@echo off
-echo Starting Frontend Server...
-python -m streamlit run src/frontend/app.py --server.port 8501

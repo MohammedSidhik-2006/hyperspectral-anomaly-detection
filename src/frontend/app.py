@@ -1,193 +1,375 @@
 import streamlit as st
 import requests
 import base64
-from io import BytesIO
-from PIL import Image
+
+import pandas as pd
 
 st.set_page_config(
-    page_title="Hyperspectral Anomaly Detection",
+    page_title="Hyperspectral Agricultural Scene Analyzer",
+    page_icon="🔬",
     layout="centered",
     initial_sidebar_state="collapsed"
 )
 
 st.markdown("""
 <style>
-body {
-    background-color: #0b1117;
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body, [data-testid="stAppViewContainer"] {
+    background: #0e0e0e !important;
+    font-family: 'Inter', sans-serif;
+    color: #e0e0e0;
 }
-[data-testid="stHeader"] {
-    background: none;
+
+[data-testid="stHeader"], [data-testid="stToolbar"], [data-testid="stDecoration"],
+#MainMenu, footer { display: none !important; }
+
+[data-testid="stAppViewContainer"] > .main > .block-container {
+    max-width: 680px !important;
+    padding: 3.5rem 1.5rem 4rem !important;
 }
-h1, .st-bw, .st-c7, .st-c6 {
-    color: black !important;
-}
-.stButton>button {
-    border-radius: 25px;
-    padding: 0.5em 2em;
-    color: #fff;
-    background: #2d77fa;
-    border: none;
-    font-size: 1em;
-    transition: background 0.2s;
-}
-.stButton>button:hover {
-    background: #174c8f;
-}
-hr {
-    margin: 2em 0 !important;
-    border-color: #252e36;
-    border-width: 1.5px;
-}
-/* Better image captions */
-.stImage > div {
-    border: 2px solid #e0e0e0;
-    border-radius: 8px;
-    padding: 5px;
-    background: white;
-}
-/* Info boxes */
-.stAlert {
-    border-radius: 8px;
-}
+
+h1 { font-size: 2.2rem !important; font-weight: 700 !important; color: #ffffff !important; letter-spacing: -0.02em !important; line-height: 1.15 !important; margin-bottom: 0.5rem !important; }
+.subtitle { font-size: 0.875rem; color: #6b7280; margin-bottom: 2rem; line-height: 1.5; }
+
+[data-testid="stFileUploader"] { background: #1a1a1a !important; border: 1px solid #2e2e2e !important; border-radius: 10px !important; padding: 0.25rem 0.5rem !important; transition: border-color 0.2s; }
+[data-testid="stFileUploader"]:hover { border-color: #4b5563 !important; }
+[data-testid="stFileUploader"] label { display: none !important; }
+[data-testid="stFileUploaderDropzone"] { background: transparent !important; border: none !important; padding: 0.75rem 0.5rem !important; }
+[data-testid="stFileUploaderDropzoneInstructions"] > div > span { color: #e0e0e0 !important; font-size: 0.9rem !important; font-weight: 600 !important; }
+
+[data-testid="stButton"] > button[kind="primary"] { background: #1d4ed8 !important; border: none !important; border-radius: 8px !important; color: #ffffff !important; font-weight: 600 !important; font-size: 0.9rem !important; padding: 0.65rem 2rem !important; width: 100% !important; }
+[data-testid="stButton"] > button[kind="primary"]:hover { background: #2563eb !important; }
+[data-testid="stButton"] > button[kind="secondary"] { width: 100% !important; }
+
+.result-title { font-size: 0.72rem; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: #6b7280; margin-bottom: 0.6rem; display: block; }
+.meta-strip { background: #1a1a1a; border: 1px solid #2e2e2e; border-radius: 8px; padding: 0.75rem 1.25rem; display: flex; gap: 2rem; margin-top: 1.5rem; flex-wrap: wrap; }
+.meta-item-key { font-size: 0.65rem; text-transform: uppercase; letter-spacing: 0.08em; color: #4b5563; margin-bottom: 0.2rem; }
+.meta-item-val { font-size: 0.85rem; font-weight: 500; color: #d1d5db; }
+
+hr { border: none !important; border-top: 1px solid #1f1f1f !important; margin: 2rem 0 !important; }
+[data-testid="stImage"] img { border-radius: 8px !important; border: 1px solid #2e2e2e !important; width: 100% !important; }
+
+::-webkit-scrollbar { width: 5px; }
+::-webkit-scrollbar-track { background: #0e0e0e; }
+::-webkit-scrollbar-thumb { background: #2e2e2e; border-radius: 3px; }
 </style>
 """, unsafe_allow_html=True)
 
-st.title("🔬 Hyperspectral Anomaly Detection")
-st.caption("Upload hyperspectral files or normal images. Choose your detection algorithm and view results instantly.")
+st.title("Hyperspectral Agricultural Scene Analyzer")
+st.markdown('<p class="subtitle">Indian Pines — Hyperspectral Analysis & Candidate Anomaly Detection</p>', unsafe_allow_html=True)
 
-# Algorithm explanation in expander
-with st.expander("ℹ️ About the Algorithms", expanded=False):
-    st.markdown("""
-    **K-Means Clustering**
-    - Segments the image into 4 distinct groups based on spectral similarity
-    - Best for: Images with clear, distinct material types
-    - Output: Color-coded segmentation map (each color = one cluster)
+API_URL = "http://localhost:8000"
+
+def display_image(img_base64, caption=None):
+    """
+    Helper function to safely display base64 encoded images with error handling.
+    """
+    if not img_base64:
+        st.error("No image data provided")
+        return
     
-    **RX (Reed-Xiaoli) Detector**
-    - Statistical method that finds pixels that differ from the background
-    - Best for: Detecting rare or unusual objects/materials
-    - Output: Heat map showing anomaly scores (red = high anomaly, dark = normal)
-    - Adjustable threshold: Lower % = only strongest anomalies, Higher % = more sensitive
-    """)
-
-uploaded_file = st.file_uploader("Upload image or hyperspectral `.mat` file", type=["png","jpg","jpeg","tiff","mat"], label_visibility='collapsed')
-
-st.markdown("### Detection Method")
-algorithm = st.radio(
-    "Choose algorithm:",
-    ["K-Means Clustering", "RX (Reed-Xiaoli) Detector"],
-    horizontal=True,
-    index=1,
-    help="K-Means: Segments into groups | RX: Finds statistical outliers"
-)
-
-threshold = None
-if "RX" in algorithm:
-    threshold = st.slider(
-        "Sensitivity (% of pixels to highlight as anomalies):",
-        1, 20, value=5, step=1,
-        help="Lower = only strongest anomalies | Higher = more sensitive detection"
-    )
-
-if uploaded_file is not None:
-    st.markdown("---")
-    st.markdown(f"📁 **File**: `{uploaded_file.name}` | **Size**: `{uploaded_file.size/1024:.1f} KB`")
-    
-    with st.expander("👁️ View Original Image", expanded=True):
-        st.image(uploaded_file, use_container_width=True)
-    
-    st.markdown("---")
-    
-    if st.button("🚀 Start Detection", type="primary", use_container_width=True):
-        with st.spinner("🔍 Analyzing image... This may take 10-30 seconds..."):
-            files = {"file": (uploaded_file.name, uploaded_file, uploaded_file.type)}
-            params = {"algorithm": "rx" if "RX" in algorithm else "kmeans"}
-            if threshold: params["threshold"] = threshold
+    try:
+        import io
+        from PIL import Image
+        
+        # Decode base64
+        if not isinstance(img_base64, str):
+            st.error("Invalid image data format")
+            return
             
-            try:
-                r = requests.post("http://localhost:8000/upload-image/", files=files, params=params, timeout=180)
-                if r.status_code == 200:
-                    result = r.json()
-                    false_color = base64.b64decode(result['false_color_image'])
-                    anomaly_map = base64.b64decode(result['anomaly_map_image'])
-                    
-                    st.success("✅ Analysis Complete!")
-                    st.markdown("---")
-                    st.markdown("### 📊 Results")
-                    
-                    # Results in columns with clear explanations
-                    col1, col2 = st.columns(2)
-                    
-                    with col1:
-                        st.markdown("#### 🎨 False Color Composite")
-                        st.caption("Enhanced visualization using selected spectral bands")
-                        st.image(false_color, use_container_width=True)
-                        st.download_button(
-                            "⬇️ Download False Color",
-                            false_color,
-                            file_name="false_color.png",
-                            mime="image/png",
-                            use_container_width=True
-                        )
-                    
-                    with col2:
-                        if "RX" in algorithm:
-                            st.markdown("#### 🔥 Anomaly Heat Map")
-                            st.caption(f"Red/bright areas = anomalies | Threshold: {threshold}%")
-                        else:
-                            st.markdown("#### 🎯 Segmentation Map")
-                            st.caption("Each color represents a different cluster/group")
-                        
-                        st.image(anomaly_map, use_container_width=True)
-                        st.download_button(
-                            "⬇️ Download Anomaly Map",
-                            anomaly_map,
-                            file_name=f"anomaly_{params['algorithm']}.png",
-                            mime="image/png",
-                            use_container_width=True
-                        )
-                    
-                    # Overlay for regular images
-                    img_exts = ["png","jpg","jpeg","tiff"]
-                    ext = uploaded_file.name.split(".")[-1].lower()
-                    if ext in img_exts:
-                        st.markdown("---")
-                        st.markdown("#### 🔀 Overlay Visualization")
-                        st.caption("Original image blended with anomaly detection results")
-                        
-                        orig = Image.open(uploaded_file).convert("RGBA")
-                        res_overlay = Image.open(BytesIO(anomaly_map)).resize(orig.size).convert("RGBA")
-                        overlay = Image.blend(orig, res_overlay, alpha=0.4)
-                        st.image(overlay, use_container_width=True)
-                        
-                        overlay_buf = BytesIO()
-                        overlay.save(overlay_buf, format='PNG')
-                        st.download_button(
-                            "⬇️ Download Overlay",
-                            overlay_buf.getvalue(),
-                            file_name="anomaly_overlay.png",
-                            mime="image/png",
-                            use_container_width=True
-                        )
-                    
-                    # Summary info
-                    st.markdown("---")
-                    st.info(f"""
-                    **Detection Summary:**
-                    - Algorithm: {algorithm}
-                    - Image Size: {result['shape'][0]}×{result['shape'][1]} pixels
-                    {f"- Threshold: {threshold}% (top anomalies highlighted)" if threshold else "- Clusters: 4 groups identified"}
-                    """)
-                    
-                else:
-                    st.error("❌ Processing failed. Please try a different image.")
-            except requests.exceptions.Timeout:
-                st.error("⏱️ Request timed out. The image might be too large. Try a smaller file.")
-            except requests.exceptions.ConnectionError:
-                st.error("🔌 Cannot connect to backend. Make sure the backend server is running on port 8000.")
-            except Exception as ex:
-                st.error(f"❌ Error: {str(ex)}")
-else:
-    st.info("👆 Upload an image or .mat file above to get started!")
+        try:
+            img_bytes = base64.b64decode(img_base64)
+        except Exception as e:
+            st.error(f"Failed to decode image data: {str(e)}")
+            return
+        
+        # Open image
+        try:
+            img = Image.open(io.BytesIO(img_bytes))
+        except Exception as e:
+            st.error(f"Failed to open image: {str(e)}")
+            return
+        
+        # Display image
+        try:
+            if caption:
+                st.image(img, caption=caption, width=680)
+            else:
+                st.image(img, width=680)
+        except Exception as e:
+            st.error(f"Failed to display image: {str(e)}")
+            
+    except Exception as e:
+        st.error(f"Unexpected error displaying image: {str(e)}")
 
-st.markdown("<hr/><small style='color:#868e96;'>Project by Batch-11 [2025]</small>", unsafe_allow_html=True)
+# -- Session State Init --
+if "analysis_result" not in st.session_state:
+    st.session_state.analysis_result = None
+if "current_threshold" not in st.session_state:
+    st.session_state.current_threshold = 5
+if "kmeans_result" not in st.session_state:
+    st.session_state.kmeans_result = None
+if "active_source" not in st.session_state:
+    st.session_state.active_source = None  # "demo" or "upload"
+if "uploaded_file_bytes" not in st.session_state:
+    st.session_state.uploaded_file_bytes = None
+if "uploaded_file_name" not in st.session_state:
+    st.session_state.uploaded_file_name = None
+
+def run_backend_analysis(algorithm="rx", threshold=5, is_demo=True, file_bytes=None, file_name=None):
+    """
+    Call backend API with proper error handling and validation.
+    Returns tuple: (result_dict or None, error_message or None)
+    """
+    params = {"algorithm": algorithm, "threshold": threshold}
+    try:
+        if is_demo:
+            resp = requests.post(f"{API_URL}/analyze-demo", params=params, timeout=180)
+        else:
+            if file_bytes is None or file_name is None:
+                return None, "File data is missing. Please upload a file."
+            files = {"file": (file_name, file_bytes, "application/octet-stream")}
+            resp = requests.post(f"{API_URL}/analyze-upload", files=files, params=params, timeout=180)
+            
+        if resp.status_code == 200:
+            try:
+                data = resp.json()
+                # Validate response contains required fields
+                if not isinstance(data, dict):
+                    return None, "Invalid response format from backend."
+                if "error" in data and data["error"]:
+                    return None, data["error"]
+                return data, None
+            except ValueError as e:
+                return None, f"Backend returned invalid JSON: {str(e)}"
+        else:
+            try:
+                error_data = resp.json()
+                error_msg = error_data.get("error", f"HTTP {resp.status_code}: Processing failed.")
+                return None, error_msg
+            except Exception:
+                return None, f"HTTP Error {resp.status_code}: {resp.reason}"
+    except requests.exceptions.Timeout:
+        return None, "Request timeout. The analysis is taking too long. Please try with a smaller file or lower threshold."
+    except requests.exceptions.ConnectionError:
+        return None, "Cannot reach backend. Ensure the FastAPI server is running on http://localhost:8000"
+    except requests.exceptions.RequestException as e:
+        return None, f"Network error: {str(e)}"
+    except Exception as e:
+        return None, f"Unexpected error: {str(e)}"
+
+# ── SECTION 1 — DATASET INPUT ──────────────────────────────────────────────────
+st.markdown('<span class="result-title">SECTION 1: DATASET INPUT</span>', unsafe_allow_html=True)
+
+col1, col2 = st.columns([1, 1])
+with col1:
+    if st.button("Analyze Indian Pines Dataset", type="primary"):
+        with st.spinner("Analyzing hyperspectral cube..."):
+            res, err = run_backend_analysis(is_demo=True, threshold=st.session_state.current_threshold)
+            if err:
+                st.error(err)
+            else:
+                st.session_state.analysis_result = res
+                st.session_state.active_source = "demo"
+                st.session_state.kmeans_result = None
+                
+with col2:
+    uploaded_file = st.file_uploader("Upload Compatible .mat File", type=["mat"], label_visibility="collapsed")
+    if uploaded_file is not None:
+        if st.button("Analyze Uploaded File", type="primary"):
+            with st.spinner("Analyzing hyperspectral cube..."):
+                file_bytes = uploaded_file.getvalue()
+                res, err = run_backend_analysis(
+                    is_demo=False, 
+                    threshold=st.session_state.current_threshold,
+                    file_bytes=file_bytes,
+                    file_name=uploaded_file.name
+                )
+                if err:
+                    st.error(err)
+                else:
+                    st.session_state.analysis_result = res
+                    st.session_state.active_source = "upload"
+                    st.session_state.uploaded_file_bytes = file_bytes
+                    st.session_state.uploaded_file_name = uploaded_file.name
+                    st.session_state.kmeans_result = None
+
+if st.session_state.analysis_result is None:
+    st.info("No dataset analyzed yet. Please run an analysis above.")
+    st.stop()
+
+res = st.session_state.analysis_result
+
+# Validate response structure
+if not isinstance(res, dict):
+    st.error("Invalid response structure from backend")
+    st.stop()
+
+if "metadata" not in res:
+    st.error("Missing metadata in response")
+    st.stop()
+
+meta = res["metadata"]
+
+# ── SECTION 2 — DATASET INFORMATION ──────────────────────────────────────────
+st.markdown("<hr>", unsafe_allow_html=True)
+st.markdown('<span class="result-title">SECTION 2: DATASET INFORMATION</span>', unsafe_allow_html=True)
+try:
+    st.markdown(f"""
+<div class="meta-strip">
+    <div><div class="meta-item-key">Dataset</div><div class="meta-item-val">{res.get("filename", "Unknown")}</div></div>
+    <div><div class="meta-item-key">Spatial Dimensions</div><div class="meta-item-val">{meta.get("height", "?")} × {meta.get("width", "?")}</div></div>
+    <div><div class="meta-item-key">Spectral Bands</div><div class="meta-item-val">{meta.get("bands", "?")}</div></div>
+    <div><div class="meta-item-key">Data Type</div><div class="meta-item-val">{meta.get("dtype", "?")}</div></div>
+    <div><div class="meta-item-key">Min / Max</div><div class="meta-item-val">{meta.get("min", "?")} / {meta.get("max", "?")}</div></div>
+</div>
+""", unsafe_allow_html=True)
+except Exception as e:
+    st.error(f"Error displaying metadata: {str(e)}")
+
+# ── SECTION 3 — FALSE-COLOUR SCENE ───────────────────────────────────────────
+st.markdown("<hr>", unsafe_allow_html=True)
+st.markdown('<span class="result-title">SECTION 3: FALSE-COLOUR SCENE</span>', unsafe_allow_html=True)
+st.markdown('<p style="font-size:0.85rem; color:#9ca3af; margin-bottom:1rem;">Generated from selected hyperspectral bands.</p>', unsafe_allow_html=True)
+if "false_color_image" in res:
+    display_image(res["false_color_image"])
+else:
+    st.error("False-color image not available in response")
+
+# ── SECTION 4 — RX ANOMALY SCORE MAP ─────────────────────────────────────────
+st.markdown("<hr>", unsafe_allow_html=True)
+st.markdown('<span class="result-title">SECTION 4: RX ANOMALY SCORE MAP</span>', unsafe_allow_html=True)
+st.markdown('<p style="font-size:0.85rem; color:#9ca3af; margin-bottom:1rem;">Continuous RX score calculation representing Mahalanobis distance from background.</p>', unsafe_allow_html=True)
+if "rx_scores_image" in res:
+    display_image(res["rx_scores_image"])
+else:
+    st.error("RX scores image not available")
+
+# ── SECTION 5 — CANDIDATE ANOMALY MASK ───────────────────────────────────────
+st.markdown("<hr>", unsafe_allow_html=True)
+st.markdown('<span class="result-title">SECTION 5: CANDIDATE ANOMALY MASK</span>', unsafe_allow_html=True)
+st.markdown('<p style="font-size:0.85rem; color:#9ca3af; margin-bottom:1rem;">Binary mask of pixels exceeding the anomaly threshold.</p>', unsafe_allow_html=True)
+
+new_threshold = st.slider("Anomaly Threshold (%)", min_value=1, max_value=20, value=st.session_state.current_threshold, step=1)
+if new_threshold != st.session_state.current_threshold:
+    st.session_state.current_threshold = new_threshold
+    with st.spinner("Recalculating with new threshold..."):
+        is_demo = (st.session_state.active_source == "demo")
+        updated_res, err = run_backend_analysis(
+            is_demo=is_demo, 
+            threshold=new_threshold,
+            file_bytes=st.session_state.uploaded_file_bytes,
+            file_name=st.session_state.uploaded_file_name
+        )
+        if err:
+            st.error(err)
+        else:
+            st.session_state.analysis_result = updated_res
+            st.rerun()
+
+if "anomaly_mask_image" in res:
+    display_image(res["anomaly_mask_image"])
+else:
+    st.error("Anomaly mask image not available")
+
+# ── SECTION 6 — SPATIAL REFINEMENT ───────────────────────────────────────────
+st.markdown("<hr>", unsafe_allow_html=True)
+st.markdown('<span class="result-title">SECTION 6: SPATIAL REFINEMENT</span>', unsafe_allow_html=True)
+st.markdown('<p style="font-size:0.85rem; color:#9ca3af; margin-bottom:1rem;">OpenCV morphological operations to remove noise and connect regions.</p>', unsafe_allow_html=True)
+if "refined_mask_image" in res:
+    display_image(res["refined_mask_image"])
+else:
+    st.error("Refined mask image not available")
+
+# ── SECTION 7 — DETECTED CANDIDATE REGIONS ───────────────────────────────────
+st.markdown("<hr>", unsafe_allow_html=True)
+st.markdown('<span class="result-title">SECTION 7: DETECTED CANDIDATE REGIONS</span>', unsafe_allow_html=True)
+if "overlay_image" in res:
+    display_image(res["overlay_image"])
+else:
+    st.error("Overlay image not available")
+
+regions = res.get("regions", [])
+if regions:
+    # Validate region data
+    valid_regions = []
+    for r in regions:
+        if not isinstance(r, dict):
+            continue
+        # Check required fields
+        required_fields = ["id", "area", "mean_score", "max_score", "centroid", "spectral_signature", "background_signature"]
+        if all(field in r for field in required_fields):
+            valid_regions.append(r)
+    
+    if valid_regions:
+        df = pd.DataFrame([{
+            "Region ID": r["id"],
+            "Area": r["area"],
+            "Mean RX Score": f"{float(r['mean_score']):.2f}",
+            "Maximum RX Score": f"{float(r['max_score']):.2f}",
+            "Centroid": f"({float(r['centroid'][0]):.1f}, {float(r['centroid'][1]):.1f})"
+        } for r in valid_regions])
+        st.dataframe(df, use_container_width=True, hide_index=True)
+        
+        # ── SECTION 8 — REGION INSPECTION ────────────────────────────────────────────
+        st.markdown("<hr>", unsafe_allow_html=True)
+        st.markdown('<span class="result-title">SECTION 8: REGION INSPECTION</span>', unsafe_allow_html=True)
+        
+        region_options = [f"Region #{r['id']}" for r in valid_regions]
+        selected_region_label = st.selectbox("Select a detected region to inspect:", region_options)
+        selected_idx = region_options.index(selected_region_label)
+        selected_region = valid_regions[selected_idx]
+        
+        # ── SECTION 9 — SPECTRAL SIGNATURE ANALYSIS ──────────────────────────────────
+        st.markdown("<hr>", unsafe_allow_html=True)
+        st.markdown('<span class="result-title">SECTION 9: SPECTRAL SIGNATURE ANALYSIS</span>', unsafe_allow_html=True)
+        st.markdown(f"**{selected_region_label} Spectral Response vs Scene Background**")
+        
+        try:
+            region_sig = selected_region.get("spectral_signature", [])
+            bg_sig = selected_region.get("background_signature", [])
+            
+            if region_sig and bg_sig and len(region_sig) == len(bg_sig):
+                sig_data = pd.DataFrame({
+                    "Spectral Band": range(len(region_sig)),
+                    "Candidate Region": [float(x) for x in region_sig],
+                    "Background Reference": [float(x) for x in bg_sig]
+                }).set_index("Spectral Band")
+                
+                st.line_chart(sig_data)
+            else:
+                st.warning("Spectral signature data is invalid or empty.")
+        except Exception as e:
+            st.error(f"Error displaying spectral signature: {str(e)}")
+    else:
+        st.warning("No valid candidate regions were detected. Try adjusting the threshold.")
+else:
+    st.info("No candidate regions were detected at this threshold.")
+
+# ── SECTION 10 — OPTIONAL K-MEANS ────────────────────────────────────────────
+st.markdown("<hr>", unsafe_allow_html=True)
+st.markdown('<span class="result-title">SECTION 10: OPTIONAL SCENE SEGMENTATION</span>', unsafe_allow_html=True)
+
+if st.button("Run K-Means Segmentation"):
+    with st.spinner("Running K-Means..."):
+        is_demo = (st.session_state.active_source == "demo")
+        k_res, k_err = run_backend_analysis(
+            algorithm="kmeans", 
+            is_demo=is_demo,
+            file_bytes=st.session_state.uploaded_file_bytes,
+            file_name=st.session_state.uploaded_file_name
+        )
+        if k_err:
+            st.error(k_err)
+        else:
+            st.session_state.kmeans_result = k_res
+            st.success("K-Means segmentation complete!")
+
+if st.session_state.kmeans_result:
+    if "cluster_map_image" in st.session_state.kmeans_result:
+        display_image(st.session_state.kmeans_result["cluster_map_image"], caption="K-Means Cluster Map")
+    else:
+        st.warning("Cluster map image not available in K-Means result")
