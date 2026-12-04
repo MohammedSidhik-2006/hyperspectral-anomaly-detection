@@ -1,16 +1,19 @@
 from fastapi import FastAPI, File, UploadFile, Query
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 import numpy as np
 import shutil
 import os
 import io
+import uuid
 import base64
 import scipy.io
 from sklearn.cluster import KMeans
 import matplotlib  # noqa: E402
 matplotlib.use('Agg')
-import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.figure import Figure  # noqa: E402
+from matplotlib.backends.backend_agg import FigureCanvasAgg  # noqa: E402
 
 # Import spatial analysis functions
 from src.backend.spatial_analysis import (
@@ -18,16 +21,21 @@ from src.backend.spatial_analysis import (
     extract_candidate_regions,
     extract_region_spectral_signature,
     generate_bounding_box_overlay,
+    generate_display_overlay,
 )
 
 app = FastAPI()
 
-# Enable CORS for frontend communication
+# Enable CORS cleanly (never pair wildcard '*' with allow_credentials=True)
+_raw_origins = os.getenv("CORS_ORIGINS", "*").strip()
+_cors_origins = [o.strip() for o in _raw_origins.split(",") if o.strip()] if _raw_origins else ["*"]
+_allow_credentials = "*" not in _cors_origins
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_origins=_cors_origins,
+    allow_credentials=_allow_credentials,
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -38,14 +46,47 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 DEMO_DATASET_PATH = "data/Pine_Dataset/Pines_Dataset.mat"
 
 
+def _is_valid_cube_array(arr):
+    """Return True if arr is a real-valued numeric 3D array with all dims > 1."""
+    if not isinstance(arr, np.ndarray) or arr.ndim != 3:
+        return False
+    if not np.issubdtype(arr.dtype, np.number) or np.issubdtype(arr.dtype, np.complexfloating):
+        return False
+    h, w, b = arr.shape
+    return h > 1 and w > 1 and b > 1
+
+
+def _load_mat_file(file_path):
+    """Load a .mat file with clear ValueError messages for invalid/unsupported files."""
+    if not os.path.exists(file_path):
+        raise FileNotFoundError(file_path)
+    try:
+        return scipy.io.loadmat(file_path)
+    except NotImplementedError as e:
+        raise ValueError(
+            "MATLAB v7.3 (HDF5) .mat files are supported only in v5/v7 format; please re-save as MATLAB v5/v7 (.mat)."
+        ) from e
+    except Exception as e:
+        raise ValueError(f"Invalid or corrupted .mat file: {str(e)}") from e
+
+
+def _sanitize_upload_filename(filename):
+    """Extract a safe basename from an uploaded filename."""
+    if not filename:
+        return ""
+    safe_name = os.path.basename(filename).strip()
+    if safe_name in {"", ".", ".."}:
+        return ""
+    return safe_name
+
+
 def detect_hyperspectral_candidates(mat_dict):
     """
     Analyzes all variables in a MAT file and identifies potential hyperspectral cubes.
     Filters out MATLAB metadata variables.
     
     Returns:
-      - List of candidate dictionaries with (variable_name, shape, array)
-      - Most likely candidate if only one exists
+      - List of candidate dictionaries with (name, shape, dtype, size_mb)
     """
     metadata_vars = {'header', 'version', 'globals', '__header__', '__version__', '__globals__'}
     candidates = []
@@ -55,21 +96,13 @@ def detect_hyperspectral_candidates(mat_dict):
         if var_name in metadata_vars or var_name.startswith('__'):
             continue
         
-        # Check if it's a numeric 3D array
-        if isinstance(var_value, np.ndarray):
-            if len(var_value.shape) == 3:
-                # Likely a hyperspectral cube
-                h, w, b = var_value.shape
-                # Reasonable hyperspectral cube should have:
-                # - spatial dimensions in reasonable range (typically 100+ pixels)
-                # - spectral dimension typically 100-500 bands
-                if h > 1 and w > 1 and b > 1:
-                    candidates.append({
-                        'name': var_name,
-                        'shape': var_value.shape,
-                        'dtype': str(var_value.dtype),
-                        'size_mb': var_value.nbytes / (1024*1024)
-                    })
+        if _is_valid_cube_array(var_value):
+            candidates.append({
+                'name': var_name,
+                'shape': list(var_value.shape),
+                'dtype': str(var_value.dtype),
+                'size_mb': round(float(var_value.nbytes) / (1024 * 1024), 4)
+            })
     
     return candidates
 
@@ -83,12 +116,12 @@ def load_and_validate_hyperspectral_cube(file_path, variable_name=None):
       - variable_name: specific variable to load (if None, auto-detect)
     
     Returns:
-      - tuple: (hsi_cube, variable_name, selected_from_options)
+      - tuple: (hsi_cube, variable_name)
     
     Raises:
       - ValueError if no valid cube found or invalid structure
     """
-    mat = scipy.io.loadmat(file_path)
+    mat = _load_mat_file(file_path)
     
     # If variable name specified, use it
     if variable_name:
@@ -99,7 +132,7 @@ def load_and_validate_hyperspectral_cube(file_path, variable_name=None):
         # Auto-detect: check common names first
         for key in ["indian_pines_corrected", "img_cube", "cube", "reflectance", 
                    "scene", "data", "array", "image", "hyperspectral"]:
-            if key in mat and isinstance(mat[key], np.ndarray) and len(mat[key].shape) == 3:
+            if key in mat and _is_valid_cube_array(mat[key]):
                 hsi_cube = mat[key]
                 variable_name = key
                 break
@@ -117,14 +150,17 @@ def load_and_validate_hyperspectral_cube(file_path, variable_name=None):
                 # Multiple candidates - return info for user selection
                 raise ValueError(f"Multiple potential cubes detected. Please specify which to analyze. Options: {[c['name'] for c in candidates]}")
     
-    # Validate it's a 3D array
+    # Validate it's a real-valued 3D numeric array
     if not isinstance(hsi_cube, np.ndarray):
-        raise ValueError(f"Selected variable is not a numeric array")
+        raise ValueError("Selected variable is not a numeric array")
+    
+    if not np.issubdtype(hsi_cube.dtype, np.number) or np.issubdtype(hsi_cube.dtype, np.complexfloating):
+        raise ValueError(f"Selected variable has unsupported dtype '{hsi_cube.dtype}'; expected real numeric data")
     
     if len(hsi_cube.shape) != 3:
         raise ValueError(f"Selected variable has {len(hsi_cube.shape)} dimensions; expected 3D hyperspectral cube")
     
-    # Validate dimensions are reasonable (not tiny, not huge)
+    # Validate dimensions are reasonable (not tiny)
     h, w, b = hsi_cube.shape
     if h < 2 or w < 2 or b < 2:
         raise ValueError(f"Invalid dimensions {hsi_cube.shape}; all dimensions must be > 1")
@@ -141,11 +177,12 @@ def preprocess_cube(hsi_cube):
         h, w, bands = hsi_cube.shape
         dtype_str = str(hsi_cube.dtype)
         
-        # Handle NaN and Inf values
-        hsi_cube_clean = np.nan_to_num(hsi_cube, nan=0.0, posinf=0.0, neginf=0.0)
+        # Convert to float64 before arithmetic to prevent signed-integer overflow
+        cube_float = np.asarray(hsi_cube, dtype=np.float64)
+        hsi_cube_clean = np.nan_to_num(cube_float, nan=0.0, posinf=0.0, neginf=0.0)
         
-        min_val = float(np.nanmin(hsi_cube_clean))
-        max_val = float(np.nanmax(hsi_cube_clean))
+        min_val = float(np.min(hsi_cube_clean))
+        max_val = float(np.max(hsi_cube_clean))
 
         metadata = {
             "height": h,
@@ -156,16 +193,14 @@ def preprocess_cube(hsi_cube):
             "max": max_val,
         }
 
-        # Min-max normalization per band to [0,1]
+        # Min-max normalization per band to [0,1], safely handling constant bands
         cube_min = hsi_cube_clean.min(axis=(0, 1), keepdims=True)
         cube_max = hsi_cube_clean.max(axis=(0, 1), keepdims=True)
+        band_range = cube_max - cube_min
         
-        # Avoid division by zero
-        denominator = (cube_max - cube_min + 1e-8)
-        norm_cube = (hsi_cube_clean - cube_min) / denominator
-        
-        # Clip to [0,1] range to handle any edge cases
-        norm_cube = np.clip(norm_cube, 0, 1)
+        safe_denom = np.where(band_range > 1e-12, band_range, 1.0)
+        norm_cube = np.where(band_range > 1e-12, (hsi_cube_clean - cube_min) / safe_denom, 0.0)
+        norm_cube = np.clip(norm_cube, 0.0, 1.0)
 
         return norm_cube, metadata
     except Exception as e:
@@ -177,16 +212,18 @@ def kmeans_detect(cube):
     """Applies K-Means clustering to group similar spectral pixels."""
     try:
         h, w, b = cube.shape
-        flat = cube.reshape(-1, b)
-        # Ensure data is finite
+        flat = np.asarray(cube, dtype=np.float64).reshape(-1, b)
         flat = np.nan_to_num(flat, nan=0.0, posinf=0.0, neginf=0.0)
-        kmeans = KMeans(n_clusters=4, random_state=42, n_init=10)
+        n_unique = len(np.unique(np.round(flat, 8), axis=0))
+        n_clusters = min(4, max(1, n_unique))
+        if n_clusters == 1:
+            return np.zeros((h, w), dtype=np.int32)
+        kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
         labels = kmeans.fit_predict(flat)
         return labels.reshape(h, w)
     except Exception as e:
         print(f"Error in K-Means detection: {e}")
-        # Return random cluster assignment as fallback
-        return np.random.randint(0, 4, (h, w))
+        return np.zeros((h, w), dtype=np.int32)
 
 
 def rx_anomaly_detection(cube):
@@ -196,22 +233,28 @@ def rx_anomaly_detection(cube):
     """
     try:
         h, w, b = cube.shape
-        flat = cube.reshape(-1, b)
+        flat = np.asarray(cube, dtype=np.float64).reshape(-1, b)
+        if flat.shape[0] < 2:
+            return np.zeros((h, w), dtype=np.float64)
+
         mean_vec = flat.mean(axis=0)
         cov = np.cov(flat, rowvar=False)
+        if np.allclose(cov, 0.0):
+            return np.zeros((h, w), dtype=np.float64)
         
         # Handle singular covariance matrices
         cov_inv = np.linalg.pinv(cov)
         diff = flat - mean_vec
 
-        # Mahalanobis distance with NaN/inf protection
-        rx_scores = np.sum(diff @ cov_inv * diff, axis=1)
+        # Squared Mahalanobis distance with non-negativity & NaN/inf protection
+        rx_scores = np.sum((diff @ cov_inv) * diff, axis=1)
         rx_scores = np.nan_to_num(rx_scores, nan=0.0, posinf=0.0, neginf=0.0)
+        rx_scores = np.maximum(rx_scores, 0.0)
         return rx_scores.reshape(h, w)
     except Exception as e:
         print(f"Error in RX anomaly detection: {e}")
         # Return zero scores as fallback
-        return np.zeros((h, w))
+        return np.zeros((h, w), dtype=np.float64)
 
 
 def threshold_anomaly_scores(rx_scores, threshold_percent=5):
@@ -219,6 +262,8 @@ def threshold_anomaly_scores(rx_scores, threshold_percent=5):
     try:
         # Ensure threshold_percent is valid
         threshold_percent = max(1, min(99, int(threshold_percent)))
+        if rx_scores.size == 0 or float(np.max(rx_scores)) <= float(np.min(rx_scores)):
+            return np.zeros_like(rx_scores, dtype=np.uint8)
         threshold_value = np.percentile(rx_scores, 100 - threshold_percent)
         binary_mask = (rx_scores >= threshold_value).astype(np.uint8)
         return binary_mask
@@ -264,28 +309,37 @@ def create_false_color_image(cube):
         return np.stack([cube[:, :, 0], cube[:, :, 0], cube[:, :, 0]], axis=-1)
 
 
-def encode_img(img, cmap=None):
-    """Renders a numpy array as a base64 encoded PNG for the frontend."""
+def encode_img(img, cmap=None, vmin=None, vmax=None):
+    """Renders a numpy array as a base64 encoded PNG using thread-safe Matplotlib Figure."""
     try:
-        fig, ax = plt.subplots(figsize=(5, 5))
+        arr = np.asarray(img)
+        if cmap is None and np.issubdtype(arr.dtype, np.floating):
+            arr = np.clip(arr, 0.0, 1.0)
+
+        fig = Figure(figsize=(5, 5))
+        FigureCanvasAgg(fig)
+        ax = fig.add_subplot(111)
         if cmap:
-            ax.imshow(img, cmap=cmap)
+            ax.imshow(arr, cmap=cmap, interpolation="nearest", vmin=vmin, vmax=vmax)
         else:
-            ax.imshow(img)
+            ax.imshow(arr, interpolation="nearest")
         ax.axis("off")
         buf = io.BytesIO()
-        plt.savefig(buf, format="png", bbox_inches="tight", pad_inches=0)
-        plt.close(fig)
+        fig.savefig(buf, format="png", bbox_inches="tight", pad_inches=0)
+        fig.clear()
         buf.seek(0)
         return base64.b64encode(buf.read()).decode()
     except Exception as e:
         print(f"Error encoding image: {e}")
-        # Return a simple placeholder encoded image (1x1 white pixel)
-        fig, ax = plt.subplots(figsize=(1, 1))
+        # Return a simple placeholder encoded image
+        fig = Figure(figsize=(1, 1))
+        FigureCanvasAgg(fig)
+        ax = fig.add_subplot(111)
         ax.imshow([[1]])
+        ax.axis("off")
         buf = io.BytesIO()
-        plt.savefig(buf, format="png")
-        plt.close(fig)
+        fig.savefig(buf, format="png")
+        fig.clear()
         buf.seek(0)
         return base64.b64encode(buf.read()).decode()
 
@@ -330,7 +384,8 @@ def process_pipeline(file_path, filename, algorithm, threshold, variable_name=No
     try:
         if algorithm == "kmeans":
             cluster_map = kmeans_detect(cube)
-            result["cluster_map_image"] = encode_img(cluster_map, cmap="tab10")
+            result["n_clusters"] = int(len(np.unique(cluster_map)))
+            result["cluster_map_image"] = encode_img(cluster_map, cmap="tab10", vmin=0, vmax=9)
 
         elif algorithm == "rx":
             # 1. Detection
@@ -347,21 +402,35 @@ def process_pipeline(file_path, filename, algorithm, threshold, variable_name=No
                     sigs = extract_region_spectral_signature(cube, r["mask_coords"])
                     r["spectral_signature"] = sigs["region_signature"]
                     r["background_signature"] = sigs["background_signature"]
+
+                    reg_arr = np.asarray(r["spectral_signature"], dtype=np.float64)
+                    bg_arr = np.asarray(r["background_signature"], dtype=np.float64)
+                    if reg_arr.size > 0 and reg_arr.size == bg_arr.size:
+                        diff_arr = reg_arr - bg_arr
+                        peak_band = int(np.argmax(np.abs(diff_arr)))
+                        r["peak_diff_band"] = peak_band
+                        r["diff_direction"] = "higher" if diff_arr[peak_band] >= 0 else "lower"
+                    else:
+                        r["peak_diff_band"] = 0
+                        r["diff_direction"] = "higher"
                 except Exception as e:
                     print(f"Error extracting signature for region {r['id']}: {e}")
                     # Use fallback empty signatures
                     r["spectral_signature"] = [0.0] * metadata["bands"]
                     r["background_signature"] = [0.0] * metadata["bands"]
+                    r["peak_diff_band"] = 0
+                    r["diff_direction"] = "higher"
                 finally:
                     # Always remove mask_coords to reduce payload
                     r.pop("mask_coords", None)
 
-            overlay = generate_bounding_box_overlay(false_color, regions)
+            overlay = generate_display_overlay(false_color, regions)
 
             # 4. Packaging
+            result["baseline_rx_median"] = float(np.median(rx_scores)) if rx_scores.size > 0 else 0.0
             result["rx_scores_image"] = encode_img(rx_scores, cmap="hot")
-            result["anomaly_mask_image"] = encode_img(binary_mask, cmap="gray")
-            result["refined_mask_image"] = encode_img(refined_mask, cmap="gray")
+            result["anomaly_mask_image"] = encode_img(binary_mask, cmap="gray", vmin=0, vmax=1)
+            result["refined_mask_image"] = encode_img(refined_mask, cmap="gray", vmin=0, vmax=1)
             result["overlay_image"] = encode_img(overlay)
             result["regions"] = regions
     except Exception as e:
@@ -376,20 +445,24 @@ async def inspect_upload(file: UploadFile = File(...)):
     Inspect an uploaded MAT file to detect potential hyperspectral cube variables.
     Returns available cube candidates for user selection.
     """
+    save_path = None
     try:
-        if file.filename is None or file.filename == "":
+        safe_filename = _sanitize_upload_filename(file.filename)
+        if not safe_filename:
             return JSONResponse({"error": "No file name provided"}, status_code=400)
         
-        ext = file.filename.split(".")[-1].lower()
+        ext = os.path.splitext(safe_filename)[1].lower().lstrip(".")
         if ext != "mat":
             return JSONResponse(
                 {"error": "This application requires a .mat file"},
                 status_code=400,
             )
         
-        # Save uploaded file temporarily
-        save_path = os.path.join(UPLOAD_DIR, file.filename)
+        # Save uploaded file temporarily using a unique filename to avoid collisions
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        save_path = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}_{safe_filename}")
         try:
+            file.file.seek(0)
             with open(save_path, "wb") as f:
                 shutil.copyfileobj(file.file, f)
         except Exception as e:
@@ -398,10 +471,13 @@ async def inspect_upload(file: UploadFile = File(...)):
                 status_code=500,
             )
         
-        # Inspect the file
+        # Inspect the file in worker threadpool so the event loop stays responsive
         try:
-            mat = scipy.io.loadmat(save_path)
-            candidates = detect_hyperspectral_candidates(mat)
+            def _inspect():
+                mat = _load_mat_file(save_path)
+                return detect_hyperspectral_candidates(mat)
+
+            candidates = await run_in_threadpool(_inspect)
             
             if len(candidates) == 0:
                 return JSONResponse(
@@ -411,13 +487,18 @@ async def inspect_upload(file: UploadFile = File(...)):
             
             # Return inspection results
             return JSONResponse({
-                "filename": file.filename,
+                "filename": safe_filename,
                 "candidates_count": len(candidates),
                 "candidates": candidates,
                 "auto_select": len(candidates) == 1,
                 "selected_variable": candidates[0]['name'] if len(candidates) == 1 else None,
             })
             
+        except ValueError as e:
+            return JSONResponse(
+                {"error": str(e)},
+                status_code=400,
+            )
         except Exception as e:
             return JSONResponse(
                 {"error": f"Failed to inspect MAT file: {str(e)}"},
@@ -429,6 +510,12 @@ async def inspect_upload(file: UploadFile = File(...)):
             {"error": f"Error during file inspection: {str(e)}"},
             status_code=500,
         )
+    finally:
+        if save_path and os.path.exists(save_path):
+            try:
+                os.remove(save_path)
+            except OSError:
+                pass
 
 
 @app.post("/analyze-demo")
@@ -444,7 +531,14 @@ async def analyze_demo(
         )
     
     try:
-        result = process_pipeline(DEMO_DATASET_PATH, "Pines_Dataset.mat", algorithm, threshold, variable_name="indian_pines_corrected")
+        result = await run_in_threadpool(
+            process_pipeline,
+            DEMO_DATASET_PATH,
+            "Pines_Dataset.mat",
+            algorithm,
+            threshold,
+            "indian_pines_corrected",
+        )
         if "error" in result:
             return JSONResponse({"error": result["error"]}, status_code=result.get("status_code", 400))
         return JSONResponse(result)
@@ -463,17 +557,19 @@ async def analyze_upload(
     variable_name: str = Query(None),
 ):
     """Endpoint for uploading and analyzing a custom dataset."""
+    save_path = None
     try:
-        if file.filename is None or file.filename == "":
+        safe_filename = _sanitize_upload_filename(file.filename)
+        if not safe_filename:
             return JSONResponse(
                 {"error": "No file name provided"},
                 status_code=400,
             )
         
-        ext = file.filename.split(".")[-1].lower()
+        ext = os.path.splitext(safe_filename)[1].lower().lstrip(".")
 
         # Reject RGB images clearly
-        if ext in ["png", "jpg", "jpeg", "tiff", "bmp", "gif"]:
+        if ext in ["png", "jpg", "jpeg", "tiff", "tif", "bmp", "gif"]:
             return JSONResponse(
                 {
                     "error": "This application requires a hyperspectral .mat file. Standard RGB images contain only three colour channels and cannot provide the required spectral information."
@@ -487,8 +583,10 @@ async def analyze_upload(
                 status_code=400,
             )
 
-        save_path = os.path.join(UPLOAD_DIR, file.filename)
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        save_path = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}_{safe_filename}")
         try:
+            file.file.seek(0)
             with open(save_path, "wb") as f:
                 shutil.copyfileobj(file.file, f)
         except Exception as e:
@@ -497,7 +595,14 @@ async def analyze_upload(
                 status_code=500,
             )
 
-        result = process_pipeline(save_path, file.filename, algorithm, threshold, variable_name=variable_name)
+        result = await run_in_threadpool(
+            process_pipeline,
+            save_path,
+            safe_filename,
+            algorithm,
+            threshold,
+            variable_name,
+        )
         if "error" in result:
             return JSONResponse({"error": result["error"]}, status_code=result.get("status_code", 400))
             
@@ -507,6 +612,12 @@ async def analyze_upload(
             {"error": f"Unexpected error during upload: {str(e)}"},
             status_code=500,
         )
+    finally:
+        if save_path and os.path.exists(save_path):
+            try:
+                os.remove(save_path)
+            except OSError:
+                pass
 
 
 # Legacy endpoint for backwards compatibility during testing

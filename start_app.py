@@ -30,6 +30,8 @@ def main():
     
     os.makedirs("data/user_uploads", exist_ok=True)
     
+    backend = None
+    frontend = None
     try:
         backend = start_backend()
         time.sleep(3)
@@ -56,14 +58,18 @@ def main():
                 
     except KeyboardInterrupt:
         print("\n\n Shutting down services...")
-        backend.terminate()
-        frontend.terminate()
-        backend.wait()
-        frontend.wait()
-        print(" Services stopped successfully")
     except Exception as e:
         print(f" Error: {e}")
         sys.exit(1)
+    finally:
+        for proc in (backend, frontend):
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        print(" Services stopped successfully")
 
 if __name__ == "__main__":
     main()
